@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::RaftConfig;
-use crate::error::RaftError;
+use crate::error::{RaftError, StorageError};
+use crate::protocol::codec::MAX_FRAME_BYTES;
 use crate::protocol::messages::RaftMessage;
 use crate::raft::log::log_is_up_to_date;
 use crate::raft::membership::Membership;
@@ -12,6 +13,35 @@ use crate::raft::snapshot::{
 };
 use crate::raft::types::{EntryType, HardState, Index, LogEntry, NodeId, Role, Snapshot, Term};
 use crate::storage::Storage;
+
+/// Byte budget for the entries of one `AppendEntries`. A lagging follower is caught up
+/// over several RPCs instead of one frame the wire limit would reject.
+pub const MAX_APPEND_BYTES: usize = 1024 * 1024;
+
+/// Largest command `propose` accepts. An entry is always replicated whole, so it has to
+/// fit in one wire frame with room left for the message around it.
+pub const MAX_PROPOSAL_BYTES: usize = MAX_FRAME_BYTES as usize / 2;
+
+/// Bytes an entry adds to an `AppendEntries` frame: the command plus its fixed fields
+/// (index, term, enum tag, length prefix), rounded up.
+fn entry_wire_size(entry: &LogEntry) -> usize {
+    const FIXED_FIELDS: usize = 32;
+    match &entry.entry_type {
+        EntryType::Command(data) => FIXED_FIELDS + data.len(),
+    }
+}
+
+/// Next duration in `[0, max]` from a SplitMix64 generator. The state is seeded per node,
+/// which keeps the engine deterministic while nodes with identical configs still draw
+/// different election timeouts.
+fn random_jitter(state: &mut u64, max: Duration) -> Duration {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    Duration::from_nanos((u128::from(z) % (max.as_nanos() + 1)) as u64)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcKind {
@@ -49,6 +79,8 @@ pub struct RaftEngine<S: Storage> {
     leader: Option<NodeId>,
     votes: HashSet<NodeId>,
     election_deadline: Instant,
+    /// Generator state behind the random part of every election timeout.
+    jitter_state: u64,
     heartbeat_deadline: Instant,
     membership: Membership,
     next_index: HashMap<NodeId, Index>,
@@ -74,9 +106,12 @@ impl<S: Storage> RaftEngine<S> {
         let membership = Membership::new(config.voters.iter().copied());
         // Everything up to a stored snapshot is committed and applied by definition.
         let snap_index = storage.first_index() - 1;
+        let mut jitter_state = config.node_id;
+        let jitter = random_jitter(&mut jitter_state, config.election_jitter);
 
         Self {
-            election_deadline: now + config.election_timeout + config.election_jitter,
+            election_deadline: now + config.election_timeout + jitter,
+            jitter_state,
             heartbeat_deadline: now + config.heartbeat_interval,
             config,
             storage,
@@ -132,6 +167,11 @@ impl<S: Storage> RaftEngine<S> {
             conf,
             state_blob,
         });
+        if self.storage.first_index() != index + 1 {
+            return Err(
+                StorageError::Msg(format!("snapshot at index {index} was not stored")).into(),
+            );
+        }
         self.snapshot_requested = false;
         Ok(())
     }
@@ -168,6 +208,12 @@ impl<S: Storage> RaftEngine<S> {
         if self.role != Role::Leader {
             return Err(RaftError::NotLeader);
         }
+        if data.len() > MAX_PROPOSAL_BYTES {
+            return Err(RaftError::ProposalTooLarge {
+                size: data.len(),
+                max: MAX_PROPOSAL_BYTES,
+            });
+        }
         let (last, _) = self.storage.last_index_term();
         let index = last + 1;
         let entry = LogEntry {
@@ -175,8 +221,11 @@ impl<S: Storage> RaftEngine<S> {
             term: self.current_term(),
             entry_type: EntryType::Command(data),
         };
-        let _ = self.storage.persist(None, &[entry]);
-        Ok((index, self.replicate_actions()))
+        self.storage.persist(None, &[entry])?;
+        let mut actions = self.replicate_actions();
+        // A sole voter is its own majority; no response will ever arrive to commit this.
+        self.maybe_commit(&mut actions);
+        Ok((index, actions))
     }
 
     pub fn next_index(&self, peer: NodeId) -> Option<Index> {
@@ -217,7 +266,8 @@ impl<S: Storage> RaftEngine<S> {
 
     pub fn next_deadline(&self) -> Instant {
         match self.role {
-            Role::Leader => self.heartbeat_deadline.min(self.election_deadline),
+            // A leader runs no election timer; its stale deadline must not wake the caller.
+            Role::Leader => self.heartbeat_deadline,
             Role::Follower | Role::Candidate => self.election_deadline,
         }
     }
@@ -332,8 +382,15 @@ impl<S: Storage> RaftEngine<S> {
         let term = self.current_term() + 1;
         let mut actions = Vec::new();
 
-        self.become_candidate(term, &mut actions);
         self.reset_election_deadline(now);
+        if !self.become_candidate(term, &mut actions) {
+            return actions;
+        }
+        if self.votes.len() >= self.membership.quorum() {
+            // Sole voter: our own vote is already a majority, and no response will come.
+            self.become_leader(term, now, &mut actions);
+            return actions;
+        }
 
         let (last_log_index, last_log_term) = self.storage.last_index_term();
         actions.push(Action::Broadcast {
@@ -348,19 +405,26 @@ impl<S: Storage> RaftEngine<S> {
         actions
     }
 
-    fn become_candidate(&mut self, term: Term, actions: &mut Vec<Action>) {
+    /// Persist the new term with our own vote, then switch role. Returns `false` and
+    /// changes nothing if that cannot be made durable: a vote the node might forget
+    /// after a restart must not be campaigned on.
+    fn become_candidate(&mut self, term: Term, actions: &mut Vec<Action>) -> bool {
+        let hs = HardState {
+            current_term: term,
+            voted_for: Some(self.config.node_id),
+        };
+        if let Err(e) = self.storage.persist(Some(hs), &[]) {
+            tracing::error!("cannot persist term {term} and own vote, not campaigning: {e}");
+            return false;
+        }
+
         self.role = Role::Candidate;
         self.leader = None;
         self.votes.clear();
         self.votes.insert(self.config.node_id);
 
-        let hs = HardState {
-            current_term: term,
-            voted_for: Some(self.config.node_id),
-        };
-        let _ = self.storage.persist(Some(hs), &[]);
-
         actions.push(Action::BecomeCandidate { term });
+        true
     }
 
     fn become_follower(&mut self, term: Term, leader: Option<NodeId>, actions: &mut Vec<Action>) {
@@ -369,7 +433,11 @@ impl<S: Storage> RaftEngine<S> {
                 current_term: term,
                 voted_for: None,
             };
-            let _ = self.storage.persist(Some(hs), &[]);
+            if let Err(e) = self.storage.persist(Some(hs), &[]) {
+                // The term stays where storage has it, so replies keep carrying the old
+                // term and the peer does not count them.
+                tracing::error!("cannot persist term {term}: {e}");
+            }
         }
 
         self.role = Role::Follower;
@@ -411,7 +479,8 @@ impl<S: Storage> RaftEngine<S> {
     }
 
     fn reset_election_deadline(&mut self, now: Instant) {
-        self.election_deadline = now + self.config.election_timeout + self.config.election_jitter;
+        let jitter = random_jitter(&mut self.jitter_state, self.config.election_jitter);
+        self.election_deadline = now + self.config.election_timeout + jitter;
     }
 
     fn handle_request_vote(
@@ -450,12 +519,19 @@ impl<S: Storage> RaftEngine<S> {
                 current_term: term.max(self.current_term()),
                 voted_for: Some(candidate_id),
             };
-            let _ = self.storage.persist(Some(new_hs), &[]);
-            vote_granted = true;
-            self.role = Role::Follower;
-            self.leader = None;
-            self.votes.clear();
-            self.reset_election_deadline(now);
+            match self.storage.persist(Some(new_hs), &[]) {
+                Ok(()) => {
+                    vote_granted = true;
+                    self.role = Role::Follower;
+                    self.leader = None;
+                    self.votes.clear();
+                    self.reset_election_deadline(now);
+                }
+                // A vote the node might forget after a restart could be cast twice.
+                Err(e) => tracing::error!(
+                    "cannot persist vote for node {candidate_id}, withholding it: {e}"
+                ),
+            }
         }
 
         actions.push(Action::Send {
@@ -591,9 +667,22 @@ impl<S: Storage> RaftEngine<S> {
             }
         }
 
-        // Durability barrier (MemoryStorage is sync): persist before success response.
+        // Durability barrier: persist before the success response, and never acknowledge
+        // entries that were not stored.
         if append_from < entries.len() {
-            let _ = self.storage.persist(None, &entries[append_from..]);
+            if let Err(e) = self.storage.persist(None, &entries[append_from..]) {
+                tracing::error!("cannot persist entries from node {from}, rejecting: {e}");
+                let (last_index, _) = self.storage.last_index_term();
+                actions.push(Action::Send {
+                    to: from,
+                    msg: RaftMessage::AppendEntriesResp {
+                        term: self.current_term(),
+                        success: false,
+                        match_index: last_index,
+                    },
+                });
+                return actions;
+            }
         }
 
         // last_new = index of last new entry in this RPC (Raft Fig. 2).
@@ -728,9 +817,17 @@ impl<S: Storage> RaftEngine<S> {
         let prev_log_term = self.term_at(prev_log_index)?;
         let (last_index, _) = self.storage.last_index_term();
         let mut entries = Vec::new();
+        let mut bytes = 0;
         let mut idx = next;
         while idx <= last_index {
-            entries.push(self.storage.entry(idx)?);
+            let entry = self.storage.entry(idx)?;
+            let size = entry_wire_size(&entry);
+            // The first entry always goes, however large, so replication keeps moving.
+            if !entries.is_empty() && bytes + size > MAX_APPEND_BYTES {
+                break;
+            }
+            bytes += size;
+            entries.push(entry);
             idx += 1;
         }
         let entries_len = entries.len();
@@ -868,12 +965,18 @@ impl<S: Storage> RaftEngine<S> {
                         conf,
                         state_blob: blob,
                     });
-                    self.commit_index = self.commit_index.max(last_included_index);
-                    self.last_applied = self.last_applied.max(last_included_index);
-                    self.snapshot_requested = false;
-                    actions.push(Action::SnapshotInstallComplete {
-                        index: last_included_index,
-                    });
+                    if self.storage.first_index() == last_included_index + 1 {
+                        self.commit_index = self.commit_index.max(last_included_index);
+                        self.last_applied = self.last_applied.max(last_included_index);
+                        self.snapshot_requested = false;
+                        actions.push(Action::SnapshotInstallComplete {
+                            index: last_included_index,
+                        });
+                    } else {
+                        tracing::error!(
+                            "snapshot at index {last_included_index} was not stored, keeping current state"
+                        );
+                    }
                 }
             }
         }

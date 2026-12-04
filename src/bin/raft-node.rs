@@ -22,7 +22,7 @@ use libp2p_raft::cluster_config::{resolve_host_port, ClusterConfig};
 use libp2p_raft::config::{RaftConfig, SeedPeer};
 use libp2p_raft::node_identity::{keypair_for_node, peer_id_for_node};
 use libp2p_raft::raft::types::{EntryType, Role};
-use libp2p_raft::storage::{FileSnapshotStorage, Storage};
+use libp2p_raft::storage::{FileStorage, Storage};
 use libp2p_raft::{Event, RaftBehaviour};
 use tracing_subscriber::EnvFilter;
 
@@ -219,15 +219,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let data_dir = env::var("DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(format!("data/node-{node_id}")));
-    let storage = FileSnapshotStorage::new(&data_dir)?;
-    if let Some(snap) = storage.snapshot() {
-        println!(
-            "loaded snapshot from {}: index={} bytes={}",
-            data_dir.display(),
-            snap.last_included_index,
-            snap.state_blob.len()
-        );
-    }
+    let storage = FileStorage::new(&data_dir)?;
+    let hard_state = storage.hard_state();
+    println!(
+        "recovered from {}: term={} voted_for={:?} snapshot_index={} last_index={}",
+        data_dir.display(),
+        hard_state.current_term,
+        hard_state.voted_for,
+        storage.first_index() - 1,
+        storage.last_index_term().0
+    );
 
     let cfg = build_config(node_id, voters, seed_peers.clone());
     let mut swarm = SwarmBuilder::with_existing_identity(kp)

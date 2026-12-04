@@ -2,7 +2,7 @@
 
 Learning / research crate: a **DIY mini-Raft** exposed as a rust-libp2p **`NetworkBehaviour`**, with a **custom** `ConnectionHandler` and stream protocol `/libp2p-raft/1.0.0`.
 
-> **Not production Raft.** Intentional simplifications: log + hard state in memory (only the snapshot is persisted to disk, via `FileSnapshotStorage`), single-step membership (add/remove one node), simple `next_index` decrement, no OpenRaft.
+> **Not production Raft.** Intentional simplifications: a deliberately plain on-disk format (`FileStorage`: no checksums, the log file is rewritten on every compaction), single-step membership (add/remove one node), simple `next_index` decrement, no OpenRaft.
 
 **Why a custom `ConnectionHandler` instead of `libp2p::request_response`?**  
 Learning goal: understand Behaviour ↔ Handler lifecycle, substream framing, and unary RPC plumbing end-to-end. Production code would often compose `request_response`; we hand-roll it on purpose.
@@ -83,7 +83,7 @@ flowchart TB
 | RaftBehaviour | Engine, peer map, pending RPCs, deadline wake, Action → network | Election/log algorithm details |
 | ConnectionHandler | Open/read/write/close framed substreams | Term, votes, commit index |
 | RaftEngine | Term, role, log, membership, logical deadlines | `PeerId`, dial, streams |
-| Storage | In-memory hard state + log + snapshot; `persist` is one in-process atomic update | Disk durability / networking |
+| Storage | Hard state + log + snapshot; `persist` returns only once they are stored (`MemoryStorage` in RAM, `FileStorage` fsynced to disk) | Networking |
 
 ### Sequence (propose → commit)
 
@@ -175,11 +175,13 @@ flowchart TB
     E -.->|"follower asks for truncated entry"| G
 ```
 
-**Replication:** `next_index` / `match_index`. On reject → **simple decrement**. New followers start with `next_index = leader_last_log_index + 1`, `match_index = 0`.
+**Election:** each timer reset draws a timeout in `[election_timeout, election_timeout + election_jitter]`, so nodes with identical configs do not split the vote forever. A cluster with a single voter elects itself and commits on its own.
+
+**Replication:** `next_index` / `match_index`. On reject → **simple decrement**. New followers start with `next_index = leader_last_log_index + 1`, `match_index = 0`. One `AppendEntries` carries at most `MAX_APPEND_BYTES` (1 MiB) of entries, so a lagging follower catches up over several RPCs; `propose` rejects commands above `MAX_PROPOSAL_BYTES` (2 MiB) because an entry must fit in one 4 MiB wire frame.
 
 **Membership:** only one Add **or** Remove at a time; reject while pending. Not joint consensus.
 
-**Storage:** `persist(hard_state, entries)` — one in-process atomic update (teaches the Raft durability *contract*; process restart still loses all state).
+**Storage:** `persist(hard_state, entries)` must return only once the data is stored; the engine withholds its vote or its acknowledgement when it fails. `MemoryStorage` keeps everything in RAM (tests, examples). `FileStorage`, used by `raft-node`, keeps `hard_state.bin`, `log.bin` and `snapshot.bin` in the node's data directory and fsyncs before returning, so a restarted node remembers its term, its vote and its log.
 
 ### Tick scheduling
 
@@ -195,7 +197,7 @@ src/
   peer_map.rs · config.rs · error.rs
   protocol/      # messages, codec, upgrade
   raft/          # engine, types, log, snapshot, membership
-  storage/       # trait + MemoryStorage + FileSnapshotStorage (snapshot.bin on disk)
+  storage/       # trait + MemoryStorage + FileStorage (all on disk) + FileSnapshotStorage (snapshot only)
   bin/
     raft-node.rs # deployable single-node binary
 config/
@@ -223,6 +225,14 @@ tests/
 List node ids from config: `cargo run --bin raft-node -- --list-nodes`
 
 Legacy env (`RAFT_PEERS`, `RAFT_VOTERS`) still works if no cluster file is present.
+
+`raft-node` keeps its term, vote, log and snapshot in `DATA_DIR` (default `data/node-<id>`). The Docker cluster stores them in the `raft-data` volume, so `docker compose down && docker compose up` resumes where it stopped; `docker compose down -v` starts from scratch.
+
+Tests without a local Rust toolchain (the repo is mounted read-only, build output goes to a named volume):
+
+```sh
+docker run --rm -v "$PWD:/src:ro" -v libp2p-raft-target:/target -e CARGO_TARGET_DIR=/target -w /src rust:1-bookworm cargo test --locked
+```
 
 ### Implementation phases
 

@@ -17,6 +17,7 @@ pub struct RaftConfig {
     pub voters: Vec<NodeId>,
     pub seed_peers: Vec<SeedPeer>,
     pub election_timeout: Duration,
+    /// Upper bound of the random delay added to `election_timeout` on every timer reset.
     pub election_jitter: Duration,
     pub heartbeat_interval: Duration,
     pub rpc_timeout: Duration,

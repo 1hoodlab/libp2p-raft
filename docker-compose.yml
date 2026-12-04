@@ -8,6 +8,9 @@ x-node: &node
   build: .
   volumes:
     - ./config/cluster.docker.toml:/etc/raft/cluster.toml:ro
+    # Term, vote, log and snapshot of each node, under /data/node-<id>.
+    # Start from scratch with: docker compose down -v
+    - raft-data:/data
   environment: &node-env
     CLUSTER_CONFIG: /etc/raft/cluster.toml
     RUST_LOG: info
@@ -90,6 +93,9 @@ services:
         ipv4_address: 172.28.0.16
     depends_on:
       - node5
+
+volumes:
+  raft-data:
 
 networks:
   raft:

@@ -24,6 +24,10 @@ pub enum RaftError {
     InvalidMembership,
     #[error("invalid snapshot index")]
     InvalidSnapshotIndex,
+    #[error("proposal of {size} bytes exceeds the {max} byte limit")]
+    ProposalTooLarge { size: usize, max: usize },
+    #[error(transparent)]
+    Storage(#[from] StorageError),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

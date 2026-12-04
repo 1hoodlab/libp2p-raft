@@ -20,11 +20,9 @@ use libp2p::swarm::{
     SubstreamProtocol,
 };
 
-use crate::protocol::codec::{decode_envelope, encode_envelope};
+use crate::protocol::codec::{decode_envelope, encode_envelope, MAX_FRAME_BYTES};
 use crate::protocol::messages::{RaftMessage, WireEnvelope};
 use crate::protocol::upgrade::raft_ready_upgrade;
-
-const MAX_FRAME_BYTES: u32 = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum FromBehaviour {
