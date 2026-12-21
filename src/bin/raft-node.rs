@@ -6,8 +6,6 @@
 //! NODE_ID=1 cargo run --bin raft-node
 //! cargo run --bin raft-node -- --list-nodes
 //! ```
-//!
-//! Legacy env (no cluster file): `RAFT_PEERS=2:127.0.0.1:4102,...` + `RAFT_VOTERS=1,2,3`
 
 use std::env;
 use std::error::Error;
@@ -18,9 +16,9 @@ use futures::future::FutureExt;
 use futures::StreamExt;
 use libp2p::swarm::SwarmEvent;
 use libp2p::{Multiaddr, PeerId, SwarmBuilder};
-use libp2p_raft::cluster_config::{resolve_host_port, ClusterConfig};
+use libp2p_raft::cluster_config::ClusterConfig;
 use libp2p_raft::config::{RaftConfig, SeedPeer};
-use libp2p_raft::node_identity::{keypair_for_node, peer_id_for_node};
+use libp2p_raft::node_identity::keypair_for_node;
 use libp2p_raft::raft::types::{EntryType, Role};
 use libp2p_raft::storage::{FileStorage, Storage};
 use libp2p_raft::{Event, RaftBehaviour};
@@ -32,35 +30,6 @@ fn cluster_config_path() -> PathBuf {
     env::var("CLUSTER_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_CLUSTER_CONFIG))
-}
-
-/// `RAFT_PEERS` format: `node_id:host:port,...`
-fn parse_peers_legacy(raw: &str, self_id: u64) -> Result<Vec<SeedPeer>, String> {
-    let mut out = Vec::new();
-    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let mut fields = part.split(':');
-        let node_id: u64 = fields
-            .next()
-            .ok_or("peer entry missing node_id")?
-            .parse()
-            .map_err(|e| format!("peer node_id: {e}"))?;
-        if node_id == self_id {
-            continue;
-        }
-        let host = fields.next().ok_or("peer entry missing host")?.to_string();
-        let port: u16 = fields
-            .next()
-            .ok_or("peer entry missing port")?
-            .parse()
-            .map_err(|e| format!("peer port: {e}"))?;
-        let addr = resolve_host_port(&host, port)?;
-        out.push(SeedPeer {
-            node_id,
-            peer_id: peer_id_for_node(node_id).map_err(|e| e.to_string())?,
-            addrs: vec![addr],
-        });
-    }
-    Ok(out)
 }
 
 async fn seed_peers_with_retry(
@@ -84,20 +53,6 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
-}
-
-fn parse_voters(raw: &str) -> Result<Vec<u64>, Box<dyn Error>> {
-    let voters: Result<Vec<_>, _> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse())
-        .collect();
-    let voters = voters?;
-    if voters.is_empty() {
-        return Err("RAFT_VOTERS must list at least one node id".into());
-    }
-    Ok(voters)
 }
 
 fn build_config(node_id: u64, voters: Vec<u64>, seed_peers: Vec<SeedPeer>) -> RaftConfig {
@@ -142,35 +97,22 @@ fn load_from_cluster(path: &Path, node_id: u64) -> Result<NodeRuntimeConfig, Str
 
 async fn load_runtime_config(node_id: u64) -> Result<NodeRuntimeConfig, Box<dyn Error>> {
     let cluster_path = cluster_config_path();
-    if cluster_path.is_file() {
-        let path = cluster_path.clone();
-        let seed_peers = seed_peers_with_retry(move || {
-            ClusterConfig::load(&path).and_then(|c| c.seed_peers(node_id))
-        })
-        .await?;
-        let mut rt = load_from_cluster(&cluster_path, node_id)?;
-        rt.seed_peers = seed_peers;
-        return Ok(rt);
+    if !cluster_path.is_file() {
+        return Err(format!(
+            "cluster config not found: {} (set CLUSTER_CONFIG to a cluster TOML file)",
+            cluster_path.display()
+        )
+        .into());
     }
 
-    let voters_raw = env::var("RAFT_VOTERS").unwrap_or_else(|_| "1,2,3".into());
-    let voters = parse_voters(&voters_raw)?;
-    let listen_port = env_u64("LISTEN_PORT", 4100 + node_id) as u16;
-    let peers_raw = env::var("RAFT_PEERS").unwrap_or_default();
-    let seed_peers = seed_peers_with_retry({
-        let raw = peers_raw;
-        move || parse_peers_legacy(&raw, node_id)
+    let path = cluster_path.clone();
+    let seed_peers = seed_peers_with_retry(move || {
+        ClusterConfig::load(&path).and_then(|c| c.seed_peers(node_id))
     })
     .await?;
-    let propose_hello = env::var("PROPOSE_HELLO")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    Ok(NodeRuntimeConfig {
-        voters,
-        seed_peers,
-        listen_port,
-        propose_hello,
-    })
+    let mut rt = load_from_cluster(&cluster_path, node_id)?;
+    rt.seed_peers = seed_peers;
+    Ok(rt)
 }
 
 fn list_nodes() -> Result<(), Box<dyn Error>> {

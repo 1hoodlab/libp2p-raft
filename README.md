@@ -224,8 +224,6 @@ tests/
 
 List node ids from config: `cargo run --bin raft-node -- --list-nodes`
 
-Legacy env (`RAFT_PEERS`, `RAFT_VOTERS`) still works if no cluster file is present.
-
 `raft-node` keeps its term, vote, log and snapshot in `DATA_DIR` (default `data/node-<id>`). The Docker cluster stores them in the `raft-data` volume, so `docker compose down && docker compose up` resumes where it stopped; `docker compose down -v` starts from scratch.
 
 Tests without a local Rust toolchain (the repo is mounted read-only, build output goes to a named volume):
